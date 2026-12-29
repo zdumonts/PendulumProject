@@ -1,121 +1,171 @@
-"""A simple live window for the balancing cart-pole."""
+"""A simple live window for the balancing cart-pole, built with Tkinter."""
 
 from __future__ import annotations
 
-import os
+import math
+import time
 
-os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-
-from math import cos, degrees, sin
-
-import pygame
+try:
+    import tkinter as tk
+    from tkinter import font as tkfont
+except ImportError as error:
+    raise SystemExit(
+        "Tkinter is not available for this Python. See README.md for install steps."
+    ) from error
 
 from .simulation import Simulation
 
-WINDOW_SIZE = (980, 600)
-FPS = 60
+WIDTH = 980
+HEIGHT = 600
+FRAME_MS = 16
 
-CARD_RECT = pygame.Rect(32, 108, 916, 374)
-RESET_RECT = pygame.Rect(32, 508, 142, 48)
+BACKGROUND = "#F2F5FA"
+CARD = "#FFFFFF"
+CARD_BORDER = "#E2E8F0"
+CARD_SHADOW = "#DDE5F0"
+TEXT = "#0F172A"
+MUTED = "#64748B"
+GUIDE = "#EEF2F7"
+RAIL = "#CBD5E1"
+RAIL_DARK = "#94A3B8"
 
-BACKGROUND = pygame.Color("#F2F5FA")
-CARD = pygame.Color("#FFFFFF")
-CARD_BORDER = pygame.Color("#E2E8F0")
-CARD_SHADOW = pygame.Color("#DDE5F0")
-TEXT = pygame.Color("#0F172A")
-MUTED = pygame.Color("#64748B")
-GUIDE = pygame.Color("#EEF2F7")
-RAIL = pygame.Color("#CBD5E1")
-RAIL_DARK = pygame.Color("#94A3B8")
+BLUE = "#2563EB"
+BLUE_HOVER = "#1D4ED8"
+WHITE = "#FFFFFF"
+WHEEL = "#0F172A"
+WHEEL_HUB = "#94A3B8"
+ROD = "#F59E0B"
+BOB = "#EA580C"
+BOB_HIGHLIGHT = "#FDBA74"
+PIVOT = "#0F172A"
 
-CART = pygame.Color("#2563EB")
-CART_HOVER = pygame.Color("#1D4ED8")
-WHEEL = pygame.Color("#0F172A")
-WHEEL_HUB = pygame.Color("#94A3B8")
-ROD = pygame.Color("#F59E0B")
-BOB = pygame.Color("#EA580C")
-BOB_HIGHLIGHT = pygame.Color("#FDBA74")
-PIVOT = pygame.Color("#0F172A")
+GOOD_BG = "#DCFCE7"
+GOOD_TEXT = "#166534"
+GOOD_DOT = "#22C55E"
+BAD_BG = "#FEE2E2"
+BAD_TEXT = "#B91C1C"
+BAD_DOT = "#EF4444"
 
-GOOD_BG = pygame.Color("#DCFCE7")
-GOOD_TEXT = pygame.Color("#166534")
-GOOD_DOT = pygame.Color("#22C55E")
-BAD_BG = pygame.Color("#FEE2E2")
-BAD_TEXT = pygame.Color("#B91C1C")
-BAD_DOT = pygame.Color("#EF4444")
+CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_BOTTOM = 32, 108, 948, 482
+CARD_WIDTH = CARD_RIGHT - CARD_LEFT
+CARD_HEIGHT = CARD_BOTTOM - CARD_TOP
+RESET_BUTTON = (32, 508, 174, 556)
 
 CART_WIDTH = 84
 CART_HEIGHT = 36
 WHEEL_RADIUS = 8
 BOB_RADIUS = 14
+MARGIN_X = 76
+PIVOT_HEIGHT = 48
 
 
-class PendulumApp:
-    """Draw the simulation and handle the Reset button and the clock."""
+class PendulumWindow:
+    """Draw the simulation and handle the Reset button, keys and timer."""
 
-    def __init__(self, simulation: Simulation | None = None) -> None:
-        pygame.display.init()
-        pygame.font.init()
-        self.screen = pygame.display.set_mode(WINDOW_SIZE)
-        pygame.display.set_caption("Inverted Pendulum")
-
+    def __init__(self, root: tk.Tk, simulation: Simulation | None = None) -> None:
+        self.root = root
         self.simulation = simulation or Simulation()
-        self.clock = pygame.time.Clock()
-        self.is_running = True
-        self.mouse_pos = (-1, -1)
+        self.button_hovered = False
+        self.last_time = time.perf_counter()
+        self.after_id: str | None = None
 
-        self.title_font = pygame.font.Font(None, 46)
-        self.subtitle_font = pygame.font.Font(None, 22)
-        self.pill_font = pygame.font.Font(None, 21)
-        self.metric_font = pygame.font.Font(None, 23)
-        self.button_font = pygame.font.Font(None, 26)
+        root.title("Inverted Pendulum")
+        root.configure(bg=BACKGROUND)
+        root.resizable(False, False)
 
-    def run(self) -> None:
-        """Run the window until the user closes it."""
-        while self.is_running:
-            # Limit the time step so a slow frame does not jump ahead.
-            elapsed = min(self.clock.tick(FPS) / 1000.0, 0.05)
-            self.handle_events()
-            self.update(elapsed)
-            self.draw()
-            pygame.display.flip()
-        pygame.quit()
+        self.canvas = tk.Canvas(
+            root,
+            width=WIDTH,
+            height=HEIGHT,
+            bg=BACKGROUND,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.canvas.pack()
 
-    def handle_events(self) -> None:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                self.is_running = False
-            elif event.type == pygame.MOUSEMOTION:
-                self.mouse_pos = event.pos
-            elif event.type == pygame.MOUSEBUTTONDOWN:
-                if event.button == 1 and RESET_RECT.collidepoint(event.pos):
-                    self.reset()
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_r:
-                    self.reset()
-                elif event.key == pygame.K_ESCAPE:
-                    self.is_running = False
+        family = tkfont.nametofont("TkDefaultFont").actual("family")
+        self.title_font = tkfont.Font(family=family, size=-32, weight="bold")
+        self.subtitle_font = tkfont.Font(family=family, size=-16)
+        self.pill_font = tkfont.Font(family=family, size=-15, weight="bold")
+        self.metric_font = tkfont.Font(family=family, size=-17)
+        self.button_font = tkfont.Font(family=family, size=-19, weight="bold")
+        self.hint_font = tkfont.Font(family=family, size=-15)
+
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", self._on_leave)
+        root.bind("<r>", self._on_key)
+        root.bind("<R>", self._on_key)
+        root.bind("<Escape>", self._on_escape)
+        root.bind("<Destroy>", self._on_destroy)
+
+        self.draw()
+        self._schedule_next_frame()
 
     def reset(self) -> None:
         """Start again with a new small tilt."""
         self.simulation.reset()
-
-    def update(self, elapsed: float) -> None:
-        self.simulation.advance(elapsed)
+        self.last_time = time.perf_counter()
+        self.draw()
 
     def draw(self) -> None:
-        self.screen.fill(BACKGROUND)
+        """Redraw the whole window."""
+        self.canvas.delete("all")
         self._draw_header()
         self._draw_scene()
         self._draw_controls()
 
+    def _schedule_next_frame(self) -> None:
+        self.after_id = self.root.after(FRAME_MS, self._tick)
+
+    def _tick(self) -> None:
+        self.after_id = None
+        now = time.perf_counter()
+        elapsed = min(max(now - self.last_time, 0.0), 0.05)
+        self.last_time = now
+        self.simulation.advance(elapsed)
+        self.draw()
+        self._schedule_next_frame()
+
+    def _on_click(self, event: tk.Event) -> None:
+        if _inside(RESET_BUTTON, event.x, event.y):
+            self.reset()
+
+    def _on_motion(self, event: tk.Event) -> None:
+        hovered = _inside(RESET_BUTTON, event.x, event.y)
+        if hovered != self.button_hovered:
+            self.button_hovered = hovered
+            self.draw()
+
+    def _on_leave(self, event: tk.Event) -> None:
+        if self.button_hovered:
+            self.button_hovered = False
+            self.draw()
+
+    def _on_key(self, event: tk.Event) -> None:
+        self.reset()
+
+    def _on_escape(self, event: tk.Event) -> None:
+        self.root.destroy()
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        # Stop the timer so no callback runs after the window is gone.
+        if event.widget is self.root and self.after_id is not None:
+            self.root.after_cancel(self.after_id)
+            self.after_id = None
+
     def _draw_header(self) -> None:
-        self._draw_text("Inverted Pendulum", self.title_font, TEXT, (36, 24))
-        self._draw_text(
-            "A cart moves on a track to keep the pendulum upright.",
-            self.subtitle_font,
-            MUTED,
-            (38, 68),
+        canvas = self.canvas
+        canvas.create_text(
+            36, 24, text="Inverted Pendulum", font=self.title_font, fill=TEXT, anchor="nw"
+        )
+        canvas.create_text(
+            38,
+            68,
+            text="A cart moves on a track to keep the pendulum upright.",
+            font=self.subtitle_font,
+            fill=MUTED,
+            anchor="nw",
         )
 
         if self.simulation.running:
@@ -125,124 +175,214 @@ class PendulumApp:
             label = f"{self.simulation.failure_reason} - press Reset"
             background, text_color, dot_color = BAD_BG, BAD_TEXT, BAD_DOT
 
-        text_image = self.pill_font.render(label, True, text_color)
-        pill = pygame.Rect(0, 0, text_image.get_width() + 48, 38)
-        pill.topright = (CARD_RECT.right, 30)
-        pygame.draw.rect(self.screen, background, pill, border_radius=19)
-        pygame.draw.circle(self.screen, dot_color, (pill.left + 21, pill.centery), 5)
-        text_top = pill.centery - text_image.get_height() // 2
-        self.screen.blit(text_image, (pill.left + 34, text_top))
+        text_width = self.pill_font.measure(label)
+        pill_right = CARD_RIGHT
+        pill_left = pill_right - text_width - 48
+        _rounded_rect(canvas, pill_left, 30, pill_right, 68, 19, fill=background)
+        canvas.create_oval(
+            pill_left + 16, 44, pill_left + 26, 54, fill=dot_color, outline=""
+        )
+        canvas.create_text(
+            pill_left + 34,
+            49,
+            text=label,
+            font=self.pill_font,
+            fill=text_color,
+            anchor="w",
+        )
 
     def _draw_scene(self) -> None:
-        width, height = CARD_RECT.size
-        card = pygame.Surface((width, height), pygame.SRCALPHA)
-        pygame.draw.rect(card, CARD, card.get_rect(), border_radius=22)
-
+        canvas = self.canvas
         state = self.simulation.state
         physics = self.simulation.physics
 
-        rail_y = height - 64
-        pivot_height = 48  # distance from the rail up to the rod mount
-        center_x = width / 2
+        _rounded_rect(
+            canvas,
+            CARD_LEFT,
+            CARD_TOP + 4,
+            CARD_RIGHT,
+            CARD_BOTTOM + 4,
+            22,
+            fill=CARD_SHADOW,
+        )
+        _rounded_rect(
+            canvas,
+            CARD_LEFT,
+            CARD_TOP,
+            CARD_RIGHT,
+            CARD_BOTTOM,
+            22,
+            fill=CARD,
+            outline=CARD_BORDER,
+        )
+
+        rail_y = CARD_TOP + CARD_HEIGHT - 64
+        center_x = CARD_LEFT + CARD_WIDTH / 2
 
         # Scale so the full track and the full rod fit inside the card.
-        horizontal_scale = (width - 2 * 76) / (2 * self.simulation.track_half_length)
-        vertical_space = rail_y - pivot_height - 34 - BOB_RADIUS
+        horizontal_scale = (CARD_WIDTH - 2 * MARGIN_X) / (
+            2 * self.simulation.track_half_length
+        )
+        vertical_space = CARD_HEIGHT - 64 - PIVOT_HEIGHT - 34 - BOB_RADIUS
         scale = min(horizontal_scale, vertical_space / physics.rod_length)
 
-        # Faint guide line at the center of the track.
-        for y in range(26, rail_y - 26, 18):
-            pygame.draw.line(card, GUIDE, (center_x, y), (center_x, y + 9), 2)
+        # Faint dashed guide at the center of the track.
+        canvas.create_line(
+            center_x,
+            CARD_TOP + 26,
+            center_x,
+            rail_y - 26,
+            fill=GUIDE,
+            width=2,
+            dash=(3, 7),
+        )
 
         # Track, end stops and tick marks.
         track_half_px = self.simulation.track_half_length * scale
         track_left = center_x - track_half_px
         track_right = center_x + track_half_px
-        rail_rect = pygame.Rect(track_left, rail_y - 4, track_half_px * 2, 8)
-        pygame.draw.rect(card, RAIL, rail_rect, border_radius=4)
+        canvas.create_line(
+            track_left, rail_y, track_right, rail_y, fill=RAIL, width=8, capstyle=tk.ROUND
+        )
         for end_x in (track_left - 6, track_right + 6):
-            pygame.draw.line(card, RAIL_DARK, (end_x, rail_y - 13), (end_x, rail_y + 11), 5)
+            canvas.create_line(
+                end_x,
+                rail_y - 13,
+                end_x,
+                rail_y + 11,
+                fill=RAIL_DARK,
+                width=5,
+                capstyle=tk.ROUND,
+            )
         for tick_x in (track_left, center_x, track_right):
-            pygame.draw.line(card, RAIL_DARK, (tick_x, rail_y + 12), (tick_x, rail_y + 18), 2)
+            canvas.create_line(
+                tick_x, rail_y + 12, tick_x, rail_y + 18, fill=RAIL_DARK, width=2
+            )
 
         # Cart body and wheels.
         cart_x = center_x + state.x * scale
-        body = pygame.Rect(
-            0,
-            rail_y - pivot_height,
-            CART_WIDTH,
-            CART_HEIGHT,
+        body_top = rail_y - PIVOT_HEIGHT
+        _rounded_rect(
+            canvas,
+            cart_x - CART_WIDTH / 2,
+            body_top,
+            cart_x + CART_WIDTH / 2,
+            body_top + CART_HEIGHT,
+            11,
+            fill=BLUE,
         )
-        body.centerx = round(cart_x)
-        pygame.draw.rect(card, CART, body, border_radius=11)
         wheel_y = rail_y - WHEEL_RADIUS
         for offset in (-22, 22):
-            wheel_center = (round(cart_x + offset), wheel_y)
-            pygame.draw.circle(card, WHEEL, wheel_center, WHEEL_RADIUS)
-            pygame.draw.circle(card, WHEEL_HUB, wheel_center, 3)
+            wheel_x = cart_x + offset
+            canvas.create_oval(
+                wheel_x - WHEEL_RADIUS,
+                wheel_y - WHEEL_RADIUS,
+                wheel_x + WHEEL_RADIUS,
+                wheel_y + WHEEL_RADIUS,
+                fill=WHEEL,
+                outline="",
+            )
+            canvas.create_oval(
+                wheel_x - 3, wheel_y - 3, wheel_x + 3, wheel_y + 3, fill=WHEEL_HUB, outline=""
+            )
 
         # Rod and bob. A positive angle leans to the right.
-        pivot = (cart_x, rail_y - pivot_height)
-        bob = (
-            pivot[0] + physics.rod_length * sin(state.angle) * scale,
-            pivot[1] - physics.rod_length * cos(state.angle) * scale,
+        pivot_x, pivot_y = cart_x, body_top
+        bob_x = pivot_x + physics.rod_length * math.sin(state.angle) * scale
+        bob_y = pivot_y - physics.rod_length * math.cos(state.angle) * scale
+        canvas.create_line(
+            pivot_x, pivot_y, bob_x, bob_y, fill=ROD, width=9, capstyle=tk.ROUND
         )
-        pygame.draw.line(card, ROD, pivot, bob, 9)
-        pygame.draw.circle(card, BOB, bob, BOB_RADIUS)
-        pygame.draw.circle(
-            card,
-            BOB_HIGHLIGHT,
-            (round(bob[0] - 4), round(bob[1] - 4)),
-            4,
+        canvas.create_oval(
+            bob_x - BOB_RADIUS,
+            bob_y - BOB_RADIUS,
+            bob_x + BOB_RADIUS,
+            bob_y + BOB_RADIUS,
+            fill=BOB,
+            outline="",
         )
-        pygame.draw.circle(card, PIVOT, (round(pivot[0]), round(pivot[1])), 6)
-
-        pygame.draw.rect(card, CARD_BORDER, card.get_rect(), width=1, border_radius=22)
-
-        pygame.draw.rect(self.screen, CARD_SHADOW, CARD_RECT.move(0, 4), border_radius=22)
-        self.screen.blit(card, CARD_RECT.topleft)
+        canvas.create_oval(
+            bob_x - 8, bob_y - 8, bob_x, bob_y, fill=BOB_HIGHLIGHT, outline=""
+        )
+        canvas.create_oval(
+            pivot_x - 6, pivot_y - 6, pivot_x + 6, pivot_y + 6, fill=PIVOT, outline=""
+        )
 
     def _draw_controls(self) -> None:
-        hovered = RESET_RECT.collidepoint(self.mouse_pos)
-        pygame.draw.rect(
-            self.screen,
-            CART_HOVER if hovered else CART,
-            RESET_RECT,
-            border_radius=14,
+        canvas = self.canvas
+        button_left, button_top, button_right, button_bottom = RESET_BUTTON
+        _rounded_rect(
+            canvas,
+            button_left,
+            button_top,
+            button_right,
+            button_bottom,
+            14,
+            fill=BLUE_HOVER if self.button_hovered else BLUE,
         )
-        button_text = self.button_font.render("Reset", True, pygame.Color("#FFFFFF"))
-        self.screen.blit(button_text, button_text.get_rect(center=RESET_RECT.center))
+        canvas.create_text(
+            (button_left + button_right) / 2,
+            (button_top + button_bottom) / 2,
+            text="Reset",
+            font=self.button_font,
+            fill=WHITE,
+            anchor="center",
+        )
+        canvas.create_text(
+            192, 532, text="Press R to reset", font=self.hint_font, fill=MUTED, anchor="w"
+        )
 
         state = self.simulation.state
         metrics = (
-            f"Tilt {degrees(state.angle):+5.1f}\u00b0"
+            f"Tilt {math.degrees(state.angle):+5.1f}\u00b0"
             f"    Cart {state.x:+.2f} m"
             f"    Force {self.simulation.force:+.1f} N"
         )
-        self._draw_text(metrics, self.metric_font, MUTED, (CARD_RECT.right, 532), "midright")
-        self._draw_text("Press R to reset", self.subtitle_font, MUTED, (192, 532), "midleft")
+        canvas.create_text(
+            CARD_RIGHT, 532, text=metrics, font=self.metric_font, fill=MUTED, anchor="e"
+        )
 
-    def _draw_text(
-        self,
-        text: str,
-        font: pygame.font.Font,
-        color: pygame.Color,
-        position: tuple[int, int],
-        anchor: str = "topleft",
-    ) -> pygame.Rect:
-        image = font.render(text, True, color)
-        rect = image.get_rect(**{anchor: position})
-        self.screen.blit(image, rect)
-        return rect
+
+def _inside(rectangle: tuple[int, int, int, int], x: float, y: float) -> bool:
+    left, top, right, bottom = rectangle
+    return left <= x <= right and top <= y <= bottom
+
+
+def _rounded_rect(
+    canvas: tk.Canvas,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    radius: float,
+    **options: object,
+) -> int:
+    """Draw a rounded rectangle as a smoothed polygon."""
+    points = [
+        x1 + radius, y1,
+        x2 - radius, y1,
+        x2, y1,
+        x2, y1 + radius,
+        x2, y2 - radius,
+        x2, y2,
+        x2 - radius, y2,
+        x1 + radius, y2,
+        x1, y2,
+        x1, y2 - radius,
+        x1, y1 + radius,
+        x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, splinesteps=24, **options)
 
 
 def main() -> None:
     """Open the live window."""
     try:
-        app = PendulumApp()
-    except pygame.error as error:
+        root = tk.Tk()
+    except tk.TclError as error:
         raise SystemExit(f"Could not open a window: {error}") from error
-    app.run()
+    PendulumWindow(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":

@@ -11,25 +11,29 @@ A controller moves the cart left and right to keep the pendulum upright.
   The rod is massless and the pendulum mass is a point mass at the rod end.
 - The controller uses LQR (linear-quadratic regulator) to choose the cart force.
   It holds the rod upright and brings the cart back to the center of the track.
-- The live window shows the cart and rod moving. It also shows the tilt,
-  cart position and force.
+- The live window uses Tkinter, Python's built-in window toolkit.
+  It shows the cart and rod moving, plus the tilt, cart position and force.
 - Click **Reset** or press **R** for a new run with a small random tilt.
   A run ends if the pendulum falls past 60 degrees or the cart leaves the track.
 
 ## Install
 
-You need Python 3.10 or newer.
+The project uses only the Python standard library. It needs no pip packages
+and no virtual environment. You need Python 3.10 or newer with Tkinter.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-```
+Check Tkinter with `python3 -m tkinter`. If a small window opens, you are ready.
+
+If Tkinter is missing:
+
+- **python.org installer:** Tkinter is included.
+- **Mac with Homebrew Python:** install the Tk package that matches `python3 --version`.
+  For Python 3.15, run `brew install python-tk@3.15`.
+- **Ubuntu or Debian:** run `sudo apt install python3-tk`.
 
 ## Run
 
 ```bash
-python -m cart_pole
+python3 -m cart_pole
 ```
 
 Close the window or press **Esc** to stop.
@@ -39,7 +43,7 @@ Close the window or press **Esc** to stop.
 - `cart_pole/physics.py` — the equations of motion.
 - `cart_pole/controller.py` — the balancing controller.
 - `cart_pole/simulation.py` — steps the physics and controller, and checks the track limits.
-- `cart_pole/window.py` — the live window and Reset button.
+- `cart_pole/window.py` — the live Tkinter window and Reset button.
 
 To change the model, edit the defaults in `CartPolePhysics` in `physics.py`.
 To change the track length or starting tilt, edit `simulation.py`.
