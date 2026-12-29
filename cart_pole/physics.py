@@ -24,19 +24,53 @@ class State(NamedTuple):
 class CartPolePhysics:
     """Equations of motion.
 
-    The rod is massless. The pendulum mass is a point mass at the rod end.
     A force in newtons pushes the cart to the right when it is positive.
+
+    By default the rod has no mass and the pendulum is a point mass at the rod
+    end. For a real rod with a tip weight, also give pendulum_com_length and
+    pendulum_inertia. Then the pendulum is a rigid body: pendulum_com_length is
+    the distance from the pivot to its center of mass, and pendulum_inertia is
+    its moment of inertia about the pivot.
     """
 
     gravity: float = 9.81
     cart_mass: float = 1.0
     pendulum_mass: float = 0.2
     rod_length: float = 0.6
+    pendulum_com_length: float | None = None
+    pendulum_inertia: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("gravity", "cart_mass", "pendulum_mass", "rod_length"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be greater than zero")
+
+        if (self.pendulum_com_length is None) != (self.pendulum_inertia is None):
+            raise ValueError(
+                "pendulum_com_length and pendulum_inertia must be given together"
+            )
+        if self.pendulum_com_length is not None and self.pendulum_inertia is not None:
+            if not 0 < self.pendulum_com_length <= self.rod_length:
+                raise ValueError("pendulum_com_length must be in (0, rod_length]")
+            minimum_inertia = self.pendulum_mass * self.pendulum_com_length**2
+            if self.pendulum_inertia < minimum_inertia:
+                raise ValueError(
+                    "pendulum_inertia is too small for the mass and center of mass"
+                )
+
+    @property
+    def center_of_mass_length(self) -> float:
+        """Distance from the pivot to the pendulum center of mass."""
+        if self.pendulum_com_length is None:
+            return self.rod_length
+        return self.pendulum_com_length
+
+    @property
+    def inertia_about_pivot(self) -> float:
+        """Moment of inertia of the pendulum about the pivot."""
+        if self.pendulum_inertia is None:
+            return self.pendulum_mass * self.rod_length**2
+        return self.pendulum_inertia
 
     def acceleration(self, state: State, force: float) -> tuple[float, float]:
         """Return (cart acceleration, angular acceleration) for a force."""
@@ -44,20 +78,27 @@ class CartPolePhysics:
         s = sin(angle)
         c = cos(angle)
 
+        lever = self.center_of_mass_length
+        inertia = self.inertia_about_pivot
         total_mass = self.cart_mass + self.pendulum_mass
-        denominator = self.cart_mass + self.pendulum_mass * s * s
-        rod_mass = self.pendulum_mass * self.rod_length
+        swing_force = self.pendulum_mass * lever * s * angle_velocity * angle_velocity
+        determinant = total_mass * inertia - (self.pendulum_mass * lever * c) ** 2
 
         angular_acceleration = (
-            total_mass * self.gravity * s
-            - c * (force + rod_mass * s * angle_velocity * angle_velocity)
-        ) / (self.rod_length * denominator)
+            total_mass * self.pendulum_mass * self.gravity * lever * s
+            - self.pendulum_mass * lever * c * (force + swing_force)
+        ) / determinant
 
         cart_acceleration = (
-            force
-            + rod_mass * s * angle_velocity * angle_velocity
-            - rod_mass * c * angular_acceleration
-        ) / total_mass
+            inertia * (force + swing_force)
+            - self.pendulum_mass
+            * self.pendulum_mass
+            * self.gravity
+            * lever
+            * lever
+            * s
+            * c
+        ) / determinant
 
         return cart_acceleration, angular_acceleration
 

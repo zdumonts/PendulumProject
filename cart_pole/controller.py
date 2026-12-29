@@ -15,7 +15,8 @@ class LQRController:
     of the gains times the state: cart position, cart speed, tilt and tilt speed.
     """
 
-    SAMPLE_TIME = 0.005  # seconds, used only to design the gains
+    SAMPLE_TIME = 0.005  # seconds, default design step (200 Hz)
+
     TOLERANCE = 1e-9
     MAX_ITERATIONS = 50_000
 
@@ -25,34 +26,50 @@ class LQRController:
         max_force: float = 20.0,
         angle_weight: float = 10.0,
         force_weight: float = 0.1,
+        sample_time: float = SAMPLE_TIME,
     ) -> None:
         if max_force <= 0:
             raise ValueError("max_force must be greater than zero")
         if angle_weight <= 0 or force_weight <= 0:
             raise ValueError("cost weights must be greater than zero")
+        if sample_time <= 0:
+            raise ValueError("sample_time must be greater than zero")
 
         self.max_force = max_force
-        self.gains = self._design(physics, angle_weight, force_weight)
+        self.sample_time = sample_time
+        self.gains = self._design(physics, angle_weight, force_weight, sample_time)
 
     @classmethod
     def _design(
-        cls, physics: CartPolePhysics, angle_weight: float, force_weight: float
+        cls,
+        physics: CartPolePhysics,
+        angle_weight: float,
+        force_weight: float,
+        dt: float,
     ) -> list[float]:
         """Compute the LQR gain for the linear model around upright."""
         cart = physics.cart_mass
         bob = physics.pendulum_mass
-        length = physics.rod_length
+        lever = physics.center_of_mass_length
+        inertia = physics.inertia_about_pivot
         gravity = physics.gravity
-        dt = cls.SAMPLE_TIME
 
-        # Linearized equations around x = 0 and angle = 0.
+        # Linearized equations around x = 0 and angle = 0. The denominator is
+        # the mass term from physics.py at angle 0. This also covers a rod with
+        # distributed mass and a tip weight.
+        determinant = (cart + bob) * inertia - (bob * lever) ** 2
         a = [
             [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, -bob * gravity / cart, 0.0],
+            [0.0, 0.0, -(bob * lever) ** 2 * gravity / determinant, 0.0],
             [0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, (cart + bob) * gravity / (cart * length), 0.0],
+            [0.0, 0.0, (cart + bob) * bob * gravity * lever / determinant, 0.0],
         ]
-        b = [[0.0], [1.0 / cart], [0.0], [-1.0 / (cart * length)]]
+        b = [
+            [0.0],
+            [inertia / determinant],
+            [0.0],
+            [-bob * lever / determinant],
+        ]
 
         # Discretize the model with a small step: x_next = a_d x + b_d force.
         a_d = [

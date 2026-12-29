@@ -13,6 +13,7 @@ except ImportError as error:
         "Tkinter is not available for this Python. See README.md for install steps."
     ) from error
 
+from .hardware import HardwareBuild, KIT_BUILD
 from .simulation import Simulation
 
 WIDTH = 980
@@ -57,6 +58,7 @@ WHEEL_RADIUS = 8
 BOB_RADIUS = 14
 MARGIN_X = 76
 PIVOT_HEIGHT = 48
+RAIL_BOTTOM_MARGIN = 48
 
 
 class PendulumWindow:
@@ -64,7 +66,12 @@ class PendulumWindow:
 
     def __init__(self, root: tk.Tk, simulation: Simulation | None = None) -> None:
         self.root = root
-        self.simulation = simulation or Simulation()
+        if simulation is None:
+            self.build: HardwareBuild | None = KIT_BUILD
+            self.simulation = self.build.make_simulation()
+        else:
+            self.build = None
+            self.simulation = simulation
         self.button_hovered = False
         self.last_time = time.perf_counter()
         self.after_id: str | None = None
@@ -90,6 +97,7 @@ class PendulumWindow:
         self.metric_font = tkfont.Font(family=family, size=-17)
         self.button_font = tkfont.Font(family=family, size=-19, weight="bold")
         self.hint_font = tkfont.Font(family=family, size=-15)
+        self.limit_font = tkfont.Font(family=family, size=-12)
 
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<Motion>", self._on_motion)
@@ -154,6 +162,17 @@ class PendulumWindow:
             self.root.after_cancel(self.after_id)
             self.after_id = None
 
+    def _subtitle_text(self) -> str:
+        if self.build is None:
+            return "A cart moves on a track to keep the pendulum upright."
+        actuator = self.build.actuator
+        return (
+            f"{actuator.short_name} | {actuator.pulley_teeth}T {actuator.belt_name} | "
+            f"{actuator.max_force:.0f} N limit | {actuator.max_speed:.2f} m/s max | "
+            f"{round(1 / self.build.control_period):.0f} Hz loop | "
+            f"{self.build.sensor_name} {self.build.sensor_bits}-bit"
+        )
+
     def _draw_header(self) -> None:
         canvas = self.canvas
         canvas.create_text(
@@ -162,7 +181,7 @@ class PendulumWindow:
         canvas.create_text(
             38,
             68,
-            text="A cart moves on a track to keep the pendulum upright.",
+            text=self._subtitle_text(),
             font=self.subtitle_font,
             fill=MUTED,
             anchor="nw",
@@ -216,14 +235,25 @@ class PendulumWindow:
             outline=CARD_BORDER,
         )
 
-        rail_y = CARD_TOP + CARD_HEIGHT - 64
+        rail_y = CARD_TOP + CARD_HEIGHT - RAIL_BOTTOM_MARGIN
         center_x = CARD_LEFT + CARD_WIDTH / 2
 
-        # Scale so the full track and the full rod fit inside the card.
-        horizontal_scale = (CARD_WIDTH - 2 * MARGIN_X) / (
-            2 * self.simulation.track_half_length
+        # For the selected build, draw the full 1000 mm rail. The cart still
+        # stops at the firmware soft limits, which are marked on the rail.
+        if self.build is None:
+            rail_half_length = self.simulation.track_half_length
+        else:
+            rail_half_length = self.build.actuator.rail_length / 2
+
+        # Scale so the full rail and the full rod fit inside the card.
+        horizontal_scale = (CARD_WIDTH - 2 * MARGIN_X) / (2 * rail_half_length)
+        vertical_space = (
+            CARD_HEIGHT
+            - RAIL_BOTTOM_MARGIN
+            - PIVOT_HEIGHT
+            - 34
+            - BOB_RADIUS
         )
-        vertical_space = CARD_HEIGHT - 64 - PIVOT_HEIGHT - 34 - BOB_RADIUS
         scale = min(horizontal_scale, vertical_space / physics.rod_length)
 
         # Faint dashed guide at the center of the track.
@@ -237,14 +267,18 @@ class PendulumWindow:
             dash=(3, 7),
         )
 
-        # Track, end stops and tick marks.
-        track_half_px = self.simulation.track_half_length * scale
-        track_left = center_x - track_half_px
-        track_right = center_x + track_half_px
+        rail_half_px = rail_half_length * scale
+        rail_left = center_x - rail_half_px
+        rail_right = center_x + rail_half_px
+        soft_half_px = self.simulation.track_half_length * scale
+        soft_left = center_x - soft_half_px
+        soft_right = center_x + soft_half_px
+
+        # Rail and its end plates.
         canvas.create_line(
-            track_left, rail_y, track_right, rail_y, fill=RAIL, width=8, capstyle=tk.ROUND
+            rail_left, rail_y, rail_right, rail_y, fill=RAIL, width=8, capstyle=tk.ROUND
         )
-        for end_x in (track_left - 6, track_right + 6):
+        for end_x in (rail_left - 6, rail_right + 6):
             canvas.create_line(
                 end_x,
                 rail_y - 13,
@@ -254,10 +288,24 @@ class PendulumWindow:
                 width=5,
                 capstyle=tk.ROUND,
             )
-        for tick_x in (track_left, center_x, track_right):
+
+        # Soft limits, center tick, and labels for the kit build.
+        for limit_x in (soft_left, soft_right):
             canvas.create_line(
-                tick_x, rail_y + 12, tick_x, rail_y + 18, fill=RAIL_DARK, width=2
+                limit_x, rail_y - 9, limit_x, rail_y + 12, fill=RAIL_DARK, width=3
             )
+            if self.build is not None:
+                canvas.create_text(
+                    limit_x,
+                    rail_y + 30,
+                    text="soft limit",
+                    font=self.limit_font,
+                    fill=MUTED,
+                    anchor="n",
+                )
+        canvas.create_line(
+            center_x, rail_y + 12, center_x, rail_y + 18, fill=RAIL_DARK, width=2
+        )
 
         # Cart body and wheels.
         cart_x = center_x + state.x * scale
@@ -333,10 +381,16 @@ class PendulumWindow:
         )
 
         state = self.simulation.state
+        max_force = getattr(self.simulation.controller, "max_force", None)
+        if isinstance(max_force, (int, float)):
+            force_text = f"{self.simulation.force:+.1f}/{max_force:.0f} N"
+        else:
+            force_text = f"{self.simulation.force:+.1f} N"
         metrics = (
             f"Tilt {math.degrees(state.angle):+5.1f}\u00b0"
             f"    Cart {state.x:+.2f} m"
-            f"    Force {self.simulation.force:+.1f} N"
+            f"    Speed {state.x_velocity:+.2f} m/s"
+            f"    Force {force_text}"
         )
         canvas.create_text(
             CARD_RIGHT, 532, text=metrics, font=self.metric_font, fill=MUTED, anchor="e"
