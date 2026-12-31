@@ -495,8 +495,9 @@ class PendulumWindow:
         if self.drag is None:
             return
         start_x, start_y, start_yaw, start_pitch = self.drag
-        yaw = start_yaw + (event.x - start_x) * DRAG_YAW_PER_PIXEL
-        pitch = start_pitch - (event.y - start_y) * DRAG_PITCH_PER_PIXEL
+        # The view moves with the pointer, as if you grab and turn the model.
+        yaw = start_yaw - (event.x - start_x) * DRAG_YAW_PER_PIXEL
+        pitch = start_pitch + (event.y - start_y) * DRAG_PITCH_PER_PIXEL
         pitch = min(MAX_PITCH, max(MIN_PITCH, pitch))
         if yaw == self.camera.yaw and pitch == self.camera.pitch:
             return
