@@ -1,4 +1,4 @@
-"""A simple live window for the balancing cart-pole, built with Tkinter."""
+"""A live 3D window for the balancing cart-pole, built with Tkinter."""
 
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ except ImportError as error:
     ) from error
 
 from .hardware import HardwareBuild, KIT_BUILD
+from .scene3d import Camera, CartPoleModel, Projector
 from .simulation import Simulation
 
 WIDTH = 980
-HEIGHT = 600
+HEIGHT = 700
 FRAME_MS = 16
 
 BACKGROUND = "#F2F5FA"
@@ -26,19 +27,14 @@ CARD_BORDER = "#E2E8F0"
 CARD_SHADOW = "#DDE5F0"
 TEXT = "#0F172A"
 MUTED = "#64748B"
-GUIDE = "#EEF2F7"
-RAIL = "#CBD5E1"
-RAIL_DARK = "#94A3B8"
+FAINT = "#94A3B8"
+LEADER = "#CBD5E1"
+SHADOW_OUTER = "#EEF3FA"
+SHADOW_INNER = "#E3EBF5"
 
 BLUE = "#2563EB"
 BLUE_HOVER = "#1D4ED8"
 WHITE = "#FFFFFF"
-WHEEL = "#0F172A"
-WHEEL_HUB = "#94A3B8"
-ROD = "#F59E0B"
-BOB = "#EA580C"
-BOB_HIGHLIGHT = "#FDBA74"
-PIVOT = "#0F172A"
 
 GOOD_BG = "#DCFCE7"
 GOOD_TEXT = "#166534"
@@ -47,22 +43,19 @@ BAD_BG = "#FEE2E2"
 BAD_TEXT = "#B91C1C"
 BAD_DOT = "#EF4444"
 
-CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_BOTTOM = 32, 108, 948, 482
-CARD_WIDTH = CARD_RIGHT - CARD_LEFT
-CARD_HEIGHT = CARD_BOTTOM - CARD_TOP
-RESET_BUTTON = (32, 508, 174, 556)
+CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_BOTTOM = 32, 100, 948, 572
+CARD_RECT = (CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_BOTTOM)
+RESET_BUTTON = (32, 596, 174, 644)
 
-CART_WIDTH = 84
-CART_HEIGHT = 36
-WHEEL_RADIUS = 8
-BOB_RADIUS = 14
-MARGIN_X = 76
-PIVOT_HEIGHT = 48
-RAIL_BOTTOM_MARGIN = 48
+FIT_MARGINS = (28.0, 40.0, 28.0, 40.0)
+DRAG_YAW_PER_PIXEL = 0.006
+DRAG_PITCH_PER_PIXEL = 0.005
+MIN_PITCH = math.radians(8.0)
+MAX_PITCH = math.radians(58.0)
 
 
 class PendulumWindow:
-    """Draw the simulation and handle the Reset button, keys and timer."""
+    """Draw the 3D simulation and handle Reset, keys, drag and timer."""
 
     def __init__(self, root: tk.Tk, simulation: Simulation | None = None) -> None:
         self.root = root
@@ -73,8 +66,20 @@ class PendulumWindow:
             self.build = None
             self.simulation = simulation
         self.button_hovered = False
+        self.needs_redraw = False
         self.last_time = time.perf_counter()
         self.after_id: str | None = None
+        self.model = CartPoleModel(self.build, self.simulation)
+        self.camera = Camera(
+            distance=self.model.camera_distance, target=self.model.camera_target
+        )
+        self.projector: Projector | None = None
+        self.static_prepared: list[tuple[int, float, list[float], str]] | None = None
+        self.face_items: list[int] = []
+        self.visible_face_count = 0
+        self.shadow_items: list[int] = []
+        self.drag: tuple[int, int, float, float] | None = None
+        self.cursor = ""
 
         root.title("Inverted Pendulum")
         root.configure(bg=BACKGROUND)
@@ -98,8 +103,15 @@ class PendulumWindow:
         self.button_font = tkfont.Font(family=family, size=-19, weight="bold")
         self.hint_font = tkfont.Font(family=family, size=-15)
         self.limit_font = tkfont.Font(family=family, size=-12)
+        self.caption_font = tkfont.Font(family=family, size=-12)
+        self.callout_font = tkfont.Font(family=family, size=-12)
 
-        self.canvas.bind("<Button-1>", self._on_click)
+        self._create_background()
+        self._update_projection()
+
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
         root.bind("<r>", self._on_key)
@@ -117,104 +129,35 @@ class PendulumWindow:
         self.draw()
 
     def draw(self) -> None:
-        """Redraw the whole window."""
-        self.canvas.delete("all")
+        """Update the 3D scene, then redraw the labels and controls above it."""
+        self._render_scene()
+        self.canvas.delete("ui")
+        self._draw_scene_labels()
         self._draw_header()
-        self._draw_scene()
         self._draw_controls()
+        self.needs_redraw = False
 
     def _schedule_next_frame(self) -> None:
         self.after_id = self.root.after(FRAME_MS, self._tick)
 
     def _tick(self) -> None:
         self.after_id = None
-        now = time.perf_counter()
-        elapsed = min(max(now - self.last_time, 0.0), 0.05)
-        self.last_time = now
+        start = time.perf_counter()
+        elapsed = min(max(start - self.last_time, 0.0), 0.05)
+        self.last_time = start
+        was_running = self.simulation.running
         self.simulation.advance(elapsed)
-        self.draw()
-        self._schedule_next_frame()
-
-    def _on_click(self, event: tk.Event) -> None:
-        if _inside(RESET_BUTTON, event.x, event.y):
-            self.reset()
-
-    def _on_motion(self, event: tk.Event) -> None:
-        hovered = _inside(RESET_BUTTON, event.x, event.y)
-        if hovered != self.button_hovered:
-            self.button_hovered = hovered
+        # Redraw live frames and any pending view/hover change. When a run has
+        # stopped and the view is still, skip the full 3D redraw.
+        if was_running or self.needs_redraw:
             self.draw()
+        spent_ms = (time.perf_counter() - start) * 1000.0
+        delay = max(1, FRAME_MS - round(spent_ms))
+        self.after_id = self.root.after(delay, self._tick)
 
-    def _on_leave(self, event: tk.Event) -> None:
-        if self.button_hovered:
-            self.button_hovered = False
-            self.draw()
-
-    def _on_key(self, event: tk.Event) -> None:
-        self.reset()
-
-    def _on_escape(self, event: tk.Event) -> None:
-        self.root.destroy()
-
-    def _on_destroy(self, event: tk.Event) -> None:
-        # Stop the timer so no callback runs after the window is gone.
-        if event.widget is self.root and self.after_id is not None:
-            self.root.after_cancel(self.after_id)
-            self.after_id = None
-
-    def _subtitle_text(self) -> str:
-        if self.build is None:
-            return "A cart moves on a track to keep the pendulum upright."
-        actuator = self.build.actuator
-        return (
-            f"{actuator.short_name} | {actuator.pulley_teeth}T {actuator.belt_name} | "
-            f"{actuator.max_force:.0f} N limit | {actuator.max_speed:.2f} m/s max | "
-            f"{round(1 / self.build.control_period):.0f} Hz loop | "
-            f"{self.build.sensor_name} {self.build.sensor_bits}-bit"
-        )
-
-    def _draw_header(self) -> None:
+    # ------------------------------------------------------------ 3D scene
+    def _create_background(self) -> None:
         canvas = self.canvas
-        canvas.create_text(
-            36, 24, text="Inverted Pendulum", font=self.title_font, fill=TEXT, anchor="nw"
-        )
-        canvas.create_text(
-            38,
-            68,
-            text=self._subtitle_text(),
-            font=self.subtitle_font,
-            fill=MUTED,
-            anchor="nw",
-        )
-
-        if self.simulation.running:
-            label = "Balancing"
-            background, text_color, dot_color = GOOD_BG, GOOD_TEXT, GOOD_DOT
-        else:
-            label = f"{self.simulation.failure_reason} - press Reset"
-            background, text_color, dot_color = BAD_BG, BAD_TEXT, BAD_DOT
-
-        text_width = self.pill_font.measure(label)
-        pill_right = CARD_RIGHT
-        pill_left = pill_right - text_width - 48
-        _rounded_rect(canvas, pill_left, 30, pill_right, 68, 19, fill=background)
-        canvas.create_oval(
-            pill_left + 16, 44, pill_left + 26, 54, fill=dot_color, outline=""
-        )
-        canvas.create_text(
-            pill_left + 34,
-            49,
-            text=label,
-            font=self.pill_font,
-            fill=text_color,
-            anchor="w",
-        )
-
-    def _draw_scene(self) -> None:
-        canvas = self.canvas
-        state = self.simulation.state
-        physics = self.simulation.physics
-
         _rounded_rect(
             canvas,
             CARD_LEFT,
@@ -234,126 +177,252 @@ class PendulumWindow:
             fill=CARD,
             outline=CARD_BORDER,
         )
+        # Soft table shadows stay under the model and follow the camera.
+        for _rect in self.model.shadow_rects:
+            for fill in (SHADOW_OUTER, SHADOW_INNER):
+                self.shadow_items.append(
+                    canvas.create_polygon(
+                        [0, 0, 0, 0, 0, 0, 0, 0],
+                        fill=fill,
+                        outline="",
+                        state="hidden",
+                    )
+                )
 
-        rail_y = CARD_TOP + CARD_HEIGHT - RAIL_BOTTOM_MARGIN
-        center_x = CARD_LEFT + CARD_WIDTH / 2
-
-        # For the selected build, draw the full 1000 mm rail. The cart still
-        # stops at the firmware soft limits, which are marked on the rail.
-        if self.build is None:
-            rail_half_length = self.simulation.track_half_length
-        else:
-            rail_half_length = self.build.actuator.rail_length / 2
-
-        # Scale so the full rail and the full rod fit inside the card.
-        horizontal_scale = (CARD_WIDTH - 2 * MARGIN_X) / (2 * rail_half_length)
-        vertical_space = (
-            CARD_HEIGHT
-            - RAIL_BOTTOM_MARGIN
-            - PIVOT_HEIGHT
-            - 34
-            - BOB_RADIUS
+    def _update_projection(self) -> None:
+        self.projector = Projector(
+            self.camera, CARD_RECT, self.model.fit_points, FIT_MARGINS
         )
-        scale = min(horizontal_scale, vertical_space / physics.rod_length)
+        self.static_prepared = None
+        self._update_shadow()
 
-        # Faint dashed guide at the center of the track.
-        canvas.create_line(
-            center_x,
-            CARD_TOP + 26,
-            center_x,
-            rail_y - 26,
-            fill=GUIDE,
-            width=2,
-            dash=(3, 7),
+    def _update_shadow(self) -> None:
+        if self.projector is None:
+            return
+        pads = (0.035, 0.008)
+        index = 0
+        for x0, x1, z0, z1, y in self.model.shadow_rects:
+            for pad in pads:
+                item = self.shadow_items[index]
+                index += 1
+                corners = (
+                    (x0 - pad, y, z0 - pad),
+                    (x1 + pad, y, z0 - pad),
+                    (x1 + pad, y, z1 + pad),
+                    (x0 - pad, y, z1 + pad),
+                )
+                coords: list[float] = []
+                for corner in corners:
+                    sx, sy, _ = self.projector.project(corner)
+                    coords.extend((sx, sy))
+                self.canvas.coords(item, *coords)
+                self.canvas.itemconfigure(item, state="normal")
+
+    def _render_scene(self) -> None:
+        projector = self.projector
+        if projector is None:
+            return
+        if self.static_prepared is None:
+            static = []
+            for face in self.model.static_faces:
+                data = projector.face_points(face)
+                if data is not None:
+                    coords, depth, fill = data
+                    static.append((face.layer, -depth, coords, fill))
+            self.static_prepared = static
+        prepared = list(self.static_prepared)
+        for face in self.model.dynamic_faces(self.simulation.state):
+            data = projector.face_points(face)
+            if data is not None:
+                coords, depth, fill = data
+                prepared.append((face.layer, -depth, coords, fill))
+        prepared.sort(key=lambda item: (item[0], item[1]))
+
+        canvas = self.canvas
+        previous = self.visible_face_count
+        for index, (_layer, _depth, coords, fill) in enumerate(prepared):
+            if index < len(self.face_items):
+                item = self.face_items[index]
+                canvas.coords(item, *coords)
+                if index >= previous:
+                    canvas.itemconfigure(
+                        item, fill=fill, outline=fill, state="normal"
+                    )
+                else:
+                    canvas.itemconfigure(item, fill=fill, outline=fill)
+            else:
+                item = canvas.create_polygon(
+                    coords,
+                    fill=fill,
+                    outline=fill,
+                    width=1,
+                    tags="scene",
+                )
+                self.face_items.append(item)
+        for index in range(len(prepared), previous):
+            canvas.itemconfigure(self.face_items[index], state="hidden")
+        self.visible_face_count = len(prepared)
+
+    # ------------------------------------------------------------ overlays
+    def _draw_scene_labels(self) -> None:
+        canvas = self.canvas
+        projector = self.projector
+        if projector is None:
+            return
+        canvas.create_text(
+            CARD_LEFT + 24,
+            CARD_TOP + 14,
+            text=self.model.caption,
+            font=self.caption_font,
+            fill=MUTED,
+            anchor="nw",
+            justify="left",
+            tags="ui",
+        )
+        canvas.create_text(
+            CARD_RIGHT - 24,
+            CARD_TOP + 14,
+            text="Drag to turn the view",
+            font=self.caption_font,
+            fill=FAINT,
+            anchor="ne",
+            tags="ui",
         )
 
-        rail_half_px = rail_half_length * scale
-        rail_left = center_x - rail_half_px
-        rail_right = center_x + rail_half_px
-        soft_half_px = self.simulation.track_half_length * scale
-        soft_left = center_x - soft_half_px
-        soft_right = center_x + soft_half_px
-
-        # Rail and its end plates.
-        canvas.create_line(
-            rail_left, rail_y, rail_right, rail_y, fill=RAIL, width=8, capstyle=tk.ROUND
-        )
-        for end_x in (rail_left - 6, rail_right + 6):
-            canvas.create_line(
-                end_x,
-                rail_y - 13,
-                end_x,
-                rail_y + 11,
-                fill=RAIL_DARK,
-                width=5,
-                capstyle=tk.ROUND,
+        if self.build is not None and self.model.soft_limit_label_points:
+            # Put both soft-limit labels in a clean row under the whole build,
+            # where they stay off the model at every camera angle.
+            floor_y = max(
+                projector.project(point)[1]
+                for point in self.model.label_floor_points
             )
-
-        # Soft limits, center tick, and labels for the kit build.
-        for limit_x in (soft_left, soft_right):
-            canvas.create_line(
-                limit_x, rail_y - 9, limit_x, rail_y + 12, fill=RAIL_DARK, width=3
-            )
-            if self.build is not None:
+            label_y = min(floor_y + 18.0, CARD_BOTTOM - 14.0)
+            for point in self.model.soft_limit_label_points:
+                sx, _, _ = projector.project(point)
+                label_x = min(max(sx, CARD_LEFT + 42), CARD_RIGHT - 42)
                 canvas.create_text(
-                    limit_x,
-                    rail_y + 30,
+                    label_x,
+                    label_y,
                     text="soft limit",
                     font=self.limit_font,
                     fill=MUTED,
-                    anchor="n",
+                    anchor="center",
+                    tags="ui",
                 )
-        canvas.create_line(
-            center_x, rail_y + 12, center_x, rail_y + 18, fill=RAIL_DARK, width=2
-        )
+            for text, anchor_point in self.model.callouts:
+                self._draw_callout(text, anchor_point)
 
-        # Cart body and wheels.
-        cart_x = center_x + state.x * scale
-        body_top = rail_y - PIVOT_HEIGHT
+    def _draw_callout(self, text: str, anchor_point: tuple[float, float, float]) -> None:
+        canvas = self.canvas
+        projector = self.projector
+        if projector is None:
+            return
+        ax, ay, _ = projector.project(anchor_point)
+        card_mid = (CARD_LEFT + CARD_RIGHT) / 2
+        chip_w = self.callout_font.measure(text) + 14.0
+        chip_h = self.callout_font.metrics("linespace") + 6.0
+        if ax >= card_mid:
+            cx = ax + 18.0 + chip_w / 2
+            cy = ay - 40.0
+        else:
+            cx = ax - 18.0 - chip_w / 2
+            cy = ay - 38.0
+        cx = min(
+            max(cx, CARD_LEFT + 14.0 + chip_w / 2),
+            CARD_RIGHT - 14.0 - chip_w / 2,
+        )
+        cy = min(
+            max(cy, CARD_TOP + 54.0 + chip_h / 2),
+            CARD_BOTTOM - 14.0 - chip_h / 2,
+        )
+        canvas.create_line(ax, ay, cx, cy, fill=LEADER, width=1, tags="ui")
+        # The white chip hides the model under the text and masks the leader.
         _rounded_rect(
             canvas,
-            cart_x - CART_WIDTH / 2,
-            body_top,
-            cart_x + CART_WIDTH / 2,
-            body_top + CART_HEIGHT,
-            11,
-            fill=BLUE,
-        )
-        wheel_y = rail_y - WHEEL_RADIUS
-        for offset in (-22, 22):
-            wheel_x = cart_x + offset
-            canvas.create_oval(
-                wheel_x - WHEEL_RADIUS,
-                wheel_y - WHEEL_RADIUS,
-                wheel_x + WHEEL_RADIUS,
-                wheel_y + WHEEL_RADIUS,
-                fill=WHEEL,
-                outline="",
-            )
-            canvas.create_oval(
-                wheel_x - 3, wheel_y - 3, wheel_x + 3, wheel_y + 3, fill=WHEEL_HUB, outline=""
-            )
-
-        # Rod and bob. A positive angle leans to the right.
-        pivot_x, pivot_y = cart_x, body_top
-        bob_x = pivot_x + physics.rod_length * math.sin(state.angle) * scale
-        bob_y = pivot_y - physics.rod_length * math.cos(state.angle) * scale
-        canvas.create_line(
-            pivot_x, pivot_y, bob_x, bob_y, fill=ROD, width=9, capstyle=tk.ROUND
-        )
-        canvas.create_oval(
-            bob_x - BOB_RADIUS,
-            bob_y - BOB_RADIUS,
-            bob_x + BOB_RADIUS,
-            bob_y + BOB_RADIUS,
-            fill=BOB,
+            cx - chip_w / 2,
+            cy - chip_h / 2,
+            cx + chip_w / 2,
+            cy + chip_h / 2,
+            6,
+            fill=CARD,
             outline="",
+            tags="ui",
         )
         canvas.create_oval(
-            bob_x - 8, bob_y - 8, bob_x, bob_y, fill=BOB_HIGHLIGHT, outline=""
+            ax - 2, ay - 2, ax + 2, ay + 2, fill=MUTED, outline="", tags="ui"
+        )
+        canvas.create_text(
+            cx,
+            cy,
+            text=text,
+            font=self.callout_font,
+            fill=MUTED,
+            anchor="center",
+            tags="ui",
+        )
+
+    def _subtitle_text(self) -> str:
+        if self.build is None:
+            return "A cart moves on a track to keep the pendulum upright."
+        actuator = self.build.actuator
+        return (
+            f"{actuator.short_name} | {actuator.pulley_teeth}T {actuator.belt_name} | "
+            f"{actuator.max_force:.0f} N limit | {actuator.max_speed:.2f} m/s max | "
+            f"{round(1 / self.build.control_period):.0f} Hz loop | "
+            f"{self.build.sensor_name} {self.build.sensor_bits}-bit"
+        )
+
+    def _draw_header(self) -> None:
+        canvas = self.canvas
+        canvas.create_text(
+            36,
+            18,
+            text="Inverted Pendulum",
+            font=self.title_font,
+            fill=TEXT,
+            anchor="nw",
+            tags="ui",
+        )
+        canvas.create_text(
+            38,
+            61,
+            text=self._subtitle_text(),
+            font=self.subtitle_font,
+            fill=MUTED,
+            anchor="nw",
+            tags="ui",
+        )
+
+        if self.simulation.running:
+            label = "Balancing"
+            background, text_color, dot_color = GOOD_BG, GOOD_TEXT, GOOD_DOT
+        else:
+            label = f"{self.simulation.failure_reason} - press Reset"
+            background, text_color, dot_color = BAD_BG, BAD_TEXT, BAD_DOT
+
+        text_width = self.pill_font.measure(label)
+        pill_right = CARD_RIGHT
+        pill_left = pill_right - text_width - 48
+        _rounded_rect(
+            canvas, pill_left, 22, pill_right, 60, 19, fill=background, tags="ui"
         )
         canvas.create_oval(
-            pivot_x - 6, pivot_y - 6, pivot_x + 6, pivot_y + 6, fill=PIVOT, outline=""
+            pill_left + 16,
+            36,
+            pill_left + 26,
+            46,
+            fill=dot_color,
+            outline="",
+            tags="ui",
+        )
+        canvas.create_text(
+            pill_left + 34,
+            41,
+            text=label,
+            font=self.pill_font,
+            fill=text_color,
+            anchor="w",
+            tags="ui",
         )
 
     def _draw_controls(self) -> None:
@@ -367,6 +436,7 @@ class PendulumWindow:
             button_bottom,
             14,
             fill=BLUE_HOVER if self.button_hovered else BLUE,
+            tags="ui",
         )
         canvas.create_text(
             (button_left + button_right) / 2,
@@ -375,9 +445,16 @@ class PendulumWindow:
             font=self.button_font,
             fill=WHITE,
             anchor="center",
+            tags="ui",
         )
         canvas.create_text(
-            192, 532, text="Press R to reset", font=self.hint_font, fill=MUTED, anchor="w"
+            192,
+            620,
+            text="Press R to reset",
+            font=self.hint_font,
+            fill=MUTED,
+            anchor="w",
+            tags="ui",
         )
 
         state = self.simulation.state
@@ -393,11 +470,89 @@ class PendulumWindow:
             f"    Force {force_text}"
         )
         canvas.create_text(
-            CARD_RIGHT, 532, text=metrics, font=self.metric_font, fill=MUTED, anchor="e"
+            CARD_RIGHT,
+            620,
+            text=metrics,
+            font=self.metric_font,
+            fill=MUTED,
+            anchor="e",
+            tags="ui",
         )
 
+    # ------------------------------------------------------------- events
+    def _on_press(self, event: tk.Event) -> None:
+        if _inside(RESET_BUTTON, event.x, event.y):
+            self.reset()
+            return
+        if _inside(CARD_RECT, event.x, event.y):
+            if self.button_hovered:
+                self.button_hovered = False
+                self.needs_redraw = True
+            self.drag = (event.x, event.y, self.camera.yaw, self.camera.pitch)
+            self._set_cursor("fleur")
 
-def _inside(rectangle: tuple[int, int, int, int], x: float, y: float) -> bool:
+    def _on_drag(self, event: tk.Event) -> None:
+        if self.drag is None:
+            return
+        start_x, start_y, start_yaw, start_pitch = self.drag
+        yaw = start_yaw + (event.x - start_x) * DRAG_YAW_PER_PIXEL
+        pitch = start_pitch - (event.y - start_y) * DRAG_PITCH_PER_PIXEL
+        pitch = min(MAX_PITCH, max(MIN_PITCH, pitch))
+        if yaw == self.camera.yaw and pitch == self.camera.pitch:
+            return
+        self.camera = Camera(
+            yaw=yaw,
+            pitch=pitch,
+            distance=self.camera.distance,
+            target=self.camera.target,
+        )
+        self._update_projection()
+        self.needs_redraw = True
+
+    def _on_release(self, event: tk.Event) -> None:
+        if self.drag is not None:
+            self.drag = None
+            self._on_motion(event)
+
+    def _on_motion(self, event: tk.Event) -> None:
+        if self.drag is not None:
+            return
+        hovered = _inside(RESET_BUTTON, event.x, event.y)
+        if hovered != self.button_hovered:
+            self.button_hovered = hovered
+            self.needs_redraw = True
+        if hovered:
+            self._set_cursor("hand2")
+        elif _inside(CARD_RECT, event.x, event.y):
+            self._set_cursor("fleur")
+        else:
+            self._set_cursor("")
+
+    def _on_leave(self, event: tk.Event) -> None:
+        if self.button_hovered and self.drag is None:
+            self.button_hovered = False
+            self.needs_redraw = True
+            self._set_cursor("")
+
+    def _set_cursor(self, cursor: str) -> None:
+        if cursor != self.cursor:
+            self.cursor = cursor
+            self.canvas.configure(cursor=cursor)
+
+    def _on_key(self, event: tk.Event) -> None:
+        self.reset()
+
+    def _on_escape(self, event: tk.Event) -> None:
+        self.root.destroy()
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        # Stop the timer so no callback runs after the window is gone.
+        if event.widget is self.root and self.after_id is not None:
+            self.root.after_cancel(self.after_id)
+            self.after_id = None
+
+
+def _inside(rectangle: tuple[float, float, float, float], x: float, y: float) -> bool:
     left, top, right, bottom = rectangle
     return left <= x <= right and top <= y <= bottom
 
